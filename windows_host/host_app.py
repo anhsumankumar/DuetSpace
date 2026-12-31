@@ -51,10 +51,18 @@ class ChaloHostWindow:
 
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
-        self.root.title("ChaloDisplay — Wireless Extended Monitor Host")
+        self.root.title("DuetSpace — Wireless Extended Monitor Host")
         self.root.geometry("760x660")
         self.root.minsize(700, 600)
         self.root.configure(bg="#0B0F17")
+
+        icon_path = HERE / "duetspace_icon.png"
+        if icon_path.exists():
+            try:
+                self._window_icon = tk.PhotoImage(file=str(icon_path))
+                self.root.iconphoto(True, self._window_icon)
+            except Exception:
+                pass
 
         self.server = DisplayHostServer(
             on_status_change=self._on_status_threadsafe,
