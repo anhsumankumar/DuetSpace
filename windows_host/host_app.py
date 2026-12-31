@@ -65,6 +65,7 @@ class ChaloHostWindow:
         self._build_ui()
         self._refresh_monitors_ui()
         self.server.start()
+        self._schedule_monitor_watch()
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
 
     def _build_styles(self) -> None:
@@ -286,6 +287,21 @@ class ChaloHostWindow:
     def _activate_extend_mode(self) -> None:
         switch_windows_extend_mode()
         self.root.after(1500, self._refresh_monitors_ui)
+
+    def _schedule_monitor_watch(self) -> None:
+        """Auto-detect when a virtual/external monitor becomes active without manual refresh."""
+        try:
+            prev_count = len(self.server._monitors)
+            fresh = self.server.refresh_monitors(auto_pick_extended=False)
+            if len(fresh) != prev_count:
+                self._refresh_monitors_ui()
+                active = self.server.get_active_monitor()
+                if active and self.server.get_stats().client_connected:
+                    self.server.set_stream_config(monitor_id=active.id)
+        except Exception:
+            pass
+        if self.root.winfo_exists():
+            self.root.after(3000, self._schedule_monitor_watch)
 
     def _refresh_monitors_ui(self) -> None:
         monitors = self.server.refresh_monitors(auto_pick_extended=True)
