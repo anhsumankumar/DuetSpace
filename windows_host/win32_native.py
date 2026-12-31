@@ -85,6 +85,7 @@ EXTENDED_VKS = {
     0x5B, 0x5C,              # Left/Right Win
     0x6F,                    # Numpad /
     0xA3, 0xA5,              # Right Ctrl, Right Alt
+    0xAD, 0xAE, 0xAF, 0xB3,  # Mute, Vol-, Vol+, Play/Pause
 }
 
 
@@ -426,6 +427,9 @@ class InputInjector:
             self._send_mouse(abs_x, abs_y, base_flags | MOUSEEVENTF_RIGHTDOWN)
         elif action == "right_up":
             self._send_mouse(abs_x, abs_y, base_flags | MOUSEEVENTF_RIGHTUP)
+        elif action == "middle_click":
+            self._send_mouse(abs_x, abs_y, base_flags | MOUSEEVENTF_MIDDLEDOWN)
+            self._send_mouse(abs_x, abs_y, base_flags | MOUSEEVENTF_MIDDLEUP)
 
     def mouse_rel(self, dx: int, dy: int, action: str) -> None:
         if action == "move":
@@ -438,9 +442,17 @@ class InputInjector:
         elif action == "click":
             self._send_mouse(0, 0, MOUSEEVENTF_LEFTDOWN)
             self._send_mouse(0, 0, MOUSEEVENTF_LEFTUP)
+        elif action == "double_click":
+            for _ in range(2):
+                self._send_mouse(0, 0, MOUSEEVENTF_LEFTDOWN)
+                self._send_mouse(0, 0, MOUSEEVENTF_LEFTUP)
+                time.sleep(0.02)
         elif action == "right_click":
             self._send_mouse(0, 0, MOUSEEVENTF_RIGHTDOWN)
             self._send_mouse(0, 0, MOUSEEVENTF_RIGHTUP)
+        elif action == "middle_click":
+            self._send_mouse(0, 0, MOUSEEVENTF_MIDDLEDOWN)
+            self._send_mouse(0, 0, MOUSEEVENTF_MIDDLEUP)
 
     def scroll(self, dy: int, dx: int = 0, monitor: MonitorInfo | None = None, nx: float | None = None, ny: float | None = None) -> None:
         if monitor is not None and nx is not None and ny is not None:

@@ -8,6 +8,18 @@ import 'package:flutter/services.dart';
 import '../models/host_models.dart';
 import '../services/native_stream_bridge.dart';
 
+class _TapRipple {
+  final int id;
+  final Offset position;
+  final Color color;
+
+  const _TapRipple({
+    required this.id,
+    required this.position,
+    required this.color,
+  });
+}
+
 class DisplayScreen extends StatefulWidget {
   final NativeStreamBridge bridge;
   final DiscoveredHost host;
@@ -15,6 +27,7 @@ class DisplayScreen extends StatefulWidget {
   final StreamPreset initialPreset;
   final int initialMonitorId;
   final bool autoLandscape;
+  final TouchMode initialTouchMode;
 
   const DisplayScreen({
     super.key,
@@ -24,6 +37,7 @@ class DisplayScreen extends StatefulWidget {
     required this.initialPreset,
     required this.initialMonitorId,
     required this.autoLandscape,
+    this.initialTouchMode = TouchMode.touchScroll,
   });
 
   @override
@@ -31,9 +45,14 @@ class DisplayScreen extends StatefulWidget {
 }
 
 class _DisplayScreenState extends State<DisplayScreen> {
+  static const double _tapSlop = 10.0;
+  static const Duration _longPressDuration = Duration(milliseconds: 420);
+  static const Duration _doubleTapWindow = Duration(milliseconds: 300);
+
   StreamSubscription<Map<String, dynamic>>? _eventSub;
   Timer? _pingTimer;
   Timer? _longPressTimer;
+  Timer? _modeHintTimer;
 
   int _textureId = -1;
   bool _connected = false;
@@ -50,21 +69,46 @@ class _DisplayScreenState extends State<DisplayScreen> {
   bool _hasExtendedDisplay = false;
   late StreamPreset _preset;
 
-  TouchMode _touchMode = TouchMode.directTouch;
+  late TouchMode _touchMode;
   VideoFitMode _fitMode = VideoFitMode.contain;
   bool _isLandscape = true;
   bool _hudCollapsed = false;
   bool _showKeyboard = false;
+  bool _showMouseDock = false;
+  bool _showEdgeScrollStrip = true;
+  bool _naturalScroll = true;
+  double _trackpadSpeed = 1.65;
+  double _scrollSpeed = 1.0;
+  bool _dragLocked = false;
+  String? _modeHintBanner;
 
-  // Multi-touch pointer tracking
+  // Multi-touch pointer state
   final Map<int, Offset> _pointers = {};
   Offset? _singleStartPos;
-  Offset? _lastTrackpadPos;
+  Offset? _lastMovePos;
   Offset? _lastTwoFingerCenter;
-  bool _dragging = false;
+  bool _movedBeyondSlop = false;
+  bool _leftButtonHeld = false;
   bool _longPressFired = false;
   bool _twoFingerMoved = false;
   int? _primaryPointerId;
+
+  // Double-tap / tap-drag tracking
+  DateTime? _lastTapTime;
+  Offset? _lastTapPos;
+  Offset? _lastTapNorm;
+  bool _isSecondTapSequence = false;
+
+  // Fractional delta accumulators so slow movements and swipes never drop
+  double _relAccumX = 0.0;
+  double _relAccumY = 0.0;
+  double _scrollAccumX = 0.0;
+  double _scrollAccumY = 0.0;
+  double? _lastEdgeStripY;
+
+  // Visual tap feedback ripples
+  final List<_TapRipple> _ripples = [];
+  int _rippleSeq = 0;
 
   // Keyboard text diffing
   final TextEditingController _kbController = TextEditingController();
@@ -81,10 +125,39 @@ class _DisplayScreenState extends State<DisplayScreen> {
     _streamW = widget.host.streamWidth;
     _streamH = widget.host.streamHeight;
     _isLandscape = widget.autoLandscape;
+    _touchMode = widget.initialTouchMode;
+    _showMouseDock = (_touchMode == TouchMode.trackpad);
 
     _applyOrientation();
     widget.bridge.setStreamingMode(true);
     _startConnection();
+    _showModeHint(_touchMode);
+  }
+
+  void _showModeHint(TouchMode mode) {
+    _modeHintTimer?.cancel();
+    setState(() {
+      _modeHintBanner = '${mode.shortLabel} Mode: ${mode.description}';
+    });
+    _modeHintTimer = Timer(const Duration(seconds: 3), () {
+      if (mounted) {
+        setState(() => _modeHintBanner = null);
+      }
+    });
+  }
+
+  void _spawnRipple(Offset pos, Color color) {
+    final id = ++_rippleSeq;
+    setState(() {
+      _ripples.add(_TapRipple(id: id, position: pos, color: color));
+    });
+    Future.delayed(const Duration(milliseconds: 340), () {
+      if (mounted) {
+        setState(() {
+          _ripples.removeWhere((r) => r.id == id);
+        });
+      }
+    });
   }
 
   Future<void> _applyOrientation() async {
@@ -203,7 +276,11 @@ class _DisplayScreenState extends State<DisplayScreen> {
 
   @override
   void dispose() {
+    if (_dragLocked || _leftButtonHeld) {
+      widget.bridge.sendMouseRel(0, 0, 'left_up');
+    }
     _longPressTimer?.cancel();
+    _modeHintTimer?.cancel();
     _pingTimer?.cancel();
     _eventSub?.cancel();
     widget.bridge.disconnect();
@@ -231,7 +308,6 @@ class _DisplayScreenState extends State<DisplayScreen> {
         drawH = drawW / videoAspect;
       }
     } else {
-      // cover
       if (viewAspect > videoAspect) {
         drawW = viewSize.width;
         drawH = drawW / videoAspect;
@@ -251,6 +327,52 @@ class _DisplayScreenState extends State<DisplayScreen> {
     return Offset(nx, ny);
   }
 
+  void _flushScroll(double deltaDx, double deltaDy, {Rect? videoRect, Offset? pos}) {
+    final dir = _naturalScroll ? 1.0 : -1.0;
+    _scrollAccumY += deltaDy * 4.8 * _scrollSpeed * dir;
+    _scrollAccumX += deltaDx * 4.8 * _scrollSpeed * (-dir);
+
+    final sendY = _scrollAccumY.truncate();
+    final sendX = _scrollAccumX.truncate();
+    if (sendY.abs() >= 12 || sendX.abs() >= 12) {
+      _scrollAccumY -= sendY;
+      _scrollAccumX -= sendX;
+      if (videoRect != null && pos != null) {
+        final norm = _toNormalized(pos, videoRect);
+        widget.bridge.sendScroll(dy: sendY, dx: sendX, nx: norm.dx, ny: norm.dy);
+      } else {
+        widget.bridge.sendScroll(dy: sendY, dx: sendX);
+      }
+    }
+  }
+
+  void _flushRelativeMouse(double deltaDx, double deltaDy) {
+    // Gentle pointer acceleration: small moves stay pixel-accurate, fast swipes cover the screen.
+    final dist = math.sqrt(deltaDx * deltaDx + deltaDy * deltaDy);
+    final accel = 1.0 + (dist / 18.0).clamp(0.0, 1.4);
+    _relAccumX += deltaDx * _trackpadSpeed * accel;
+    _relAccumY += deltaDy * _trackpadSpeed * accel;
+    final sx = _relAccumX.truncate();
+    final sy = _relAccumY.truncate();
+    if (sx != 0 || sy != 0) {
+      _relAccumX -= sx;
+      _relAccumY -= sy;
+      widget.bridge.sendMouseRel(sx.toDouble(), sy.toDouble(), 'move');
+    }
+  }
+
+  void _releaseHeldLeftIfNeeded(Offset localPos, Rect videoRect) {
+    if (_leftButtonHeld && !_dragLocked) {
+      _leftButtonHeld = false;
+      if (_touchMode == TouchMode.trackpad) {
+        widget.bridge.sendMouseRel(0, 0, 'left_up');
+      } else {
+        final norm = _toNormalized(localPos, videoRect);
+        widget.bridge.sendMouseAbs(norm.dx, norm.dy, 'up');
+      }
+    }
+  }
+
   void _onPointerDown(PointerDownEvent e, Rect videoRect) {
     if (_touchMode == TouchMode.viewOnly) return;
     _pointers[e.pointer] = e.localPosition;
@@ -258,25 +380,40 @@ class _DisplayScreenState extends State<DisplayScreen> {
     if (_pointers.length == 1) {
       _primaryPointerId = e.pointer;
       _singleStartPos = e.localPosition;
-      _lastTrackpadPos = e.localPosition;
-      _dragging = false;
+      _lastMovePos = e.localPosition;
+      _movedBeyondSlop = false;
       _longPressFired = false;
       _twoFingerMoved = false;
+      _scrollAccumX = 0.0;
+      _scrollAccumY = 0.0;
 
-      if (_touchMode == TouchMode.directTouch) {
-        _longPressTimer?.cancel();
-        _longPressTimer = Timer(const Duration(milliseconds: 450), () {
-          if (_pointers.length == 1 && !_dragging && _singleStartPos != null) {
-            _longPressFired = true;
+      final now = DateTime.now();
+      _isSecondTapSequence = _lastTapTime != null &&
+          _lastTapPos != null &&
+          now.difference(_lastTapTime!) <= _doubleTapWindow &&
+          (e.localPosition - _lastTapPos!).distance <= 28.0;
+
+      _longPressTimer?.cancel();
+      _longPressTimer = Timer(_longPressDuration, () {
+        if (_pointers.length == 1 && !_movedBeyondSlop && _singleStartPos != null) {
+          _longPressFired = true;
+          if (_touchMode == TouchMode.trackpad) {
+            widget.bridge.sendMouseRel(0, 0, 'right_click');
+          } else {
             final norm = _toNormalized(_singleStartPos!, videoRect);
             widget.bridge.sendMouseAbs(norm.dx, norm.dy, 'right_click');
-            HapticFeedback.mediumImpact();
           }
-        });
-      }
+          _spawnRipple(_singleStartPos!, const Color(0xFFF59E0B));
+          HapticFeedback.mediumImpact();
+        }
+      });
     } else if (_pointers.length == 2) {
       _longPressTimer?.cancel();
+      // Release any active drag cleanly before entering 2-finger scroll/right-click.
+      _releaseHeldLeftIfNeeded(e.localPosition, videoRect);
       _twoFingerMoved = false;
+      _scrollAccumX = 0.0;
+      _scrollAccumY = 0.0;
       final vals = _pointers.values.toList();
       _lastTwoFingerCenter = (vals[0] + vals[1]) / 2.0;
     }
@@ -292,14 +429,13 @@ class _DisplayScreenState extends State<DisplayScreen> {
       final center = (vals[0] + vals[1]) / 2.0;
       if (_lastTwoFingerCenter != null) {
         final delta = center - _lastTwoFingerCenter!;
-        if (delta.distance > 2.0) {
+        if (delta.distance > 1.5) {
           _twoFingerMoved = true;
-          final norm = _toNormalized(center, videoRect);
-          widget.bridge.sendScroll(
-            dy: (delta.dy * 3.5).round(),
-            dx: (-delta.dx * 3.5).round(),
-            nx: norm.dx,
-            ny: norm.dy,
+          _flushScroll(
+            delta.dx,
+            delta.dy,
+            videoRect: _touchMode == TouchMode.trackpad ? null : videoRect,
+            pos: center,
           );
           _lastTwoFingerCenter = center;
         }
@@ -308,27 +444,46 @@ class _DisplayScreenState extends State<DisplayScreen> {
     }
 
     if (_pointers.length == 1 && e.pointer == _primaryPointerId) {
-      if (_touchMode == TouchMode.directTouch) {
-        if (_longPressFired) return;
-        final start = _singleStartPos;
-        if (!_dragging && start != null && (e.localPosition - start).distance > 10.0) {
-          _longPressTimer?.cancel();
-          _dragging = true;
+      final start = _singleStartPos ?? e.localPosition;
+      final prev = _lastMovePos ?? e.localPosition;
+      final stepDelta = e.localPosition - prev;
+      _lastMovePos = e.localPosition;
+
+      if (!_movedBeyondSlop && (e.localPosition - start).distance > _tapSlop) {
+        _movedBeyondSlop = true;
+        _longPressTimer?.cancel();
+
+        // Start mouse-down drag if in directDrag, OR if user did double-tap-and-hold in Scroll/Trackpad!
+        if (_touchMode == TouchMode.directDrag) {
+          _leftButtonHeld = true;
           final startNorm = _toNormalized(start, videoRect);
           widget.bridge.sendMouseAbs(startNorm.dx, startNorm.dy, 'down');
+        } else if (_isSecondTapSequence) {
+          _leftButtonHeld = true;
+          if (_touchMode == TouchMode.trackpad) {
+            widget.bridge.sendMouseRel(0, 0, 'left_down');
+          } else {
+            final startNorm = _toNormalized(start, videoRect);
+            widget.bridge.sendMouseAbs(startNorm.dx, startNorm.dy, 'down');
+          }
         }
-        if (_dragging) {
+      }
+
+      if (!_movedBeyondSlop) return;
+
+      if (_touchMode == TouchMode.touchScroll) {
+        if (_leftButtonHeld || _dragLocked) {
           final norm = _toNormalized(e.localPosition, videoRect);
           widget.bridge.sendMouseAbs(norm.dx, norm.dy, 'move');
+        } else {
+          // 1-finger swipe = ultra-smooth Windows scroll!
+          _flushScroll(stepDelta.dx, stepDelta.dy, videoRect: videoRect, pos: start);
         }
+      } else if (_touchMode == TouchMode.directDrag) {
+        final norm = _toNormalized(e.localPosition, videoRect);
+        widget.bridge.sendMouseAbs(norm.dx, norm.dy, 'move');
       } else if (_touchMode == TouchMode.trackpad) {
-        final prev = _lastTrackpadPos ?? e.localPosition;
-        final delta = e.localPosition - prev;
-        _lastTrackpadPos = e.localPosition;
-        if (delta.distance > 0.5) {
-          _dragging = true;
-          widget.bridge.sendMouseRel(delta.dx * 1.65, delta.dy * 1.65, 'move');
-        }
+        _flushRelativeMouse(stepDelta.dx, stepDelta.dy);
       }
     }
   }
@@ -342,39 +497,59 @@ class _DisplayScreenState extends State<DisplayScreen> {
 
     if (wasTwoFinger && !_twoFingerMoved && !cancelled) {
       final norm = _toNormalized(e.localPosition, videoRect);
-      if (_touchMode == TouchMode.directTouch) {
-        widget.bridge.sendMouseAbs(norm.dx, norm.dy, 'right_click');
-      } else {
+      if (_touchMode == TouchMode.trackpad) {
         widget.bridge.sendMouseRel(0, 0, 'right_click');
+      } else {
+        widget.bridge.sendMouseAbs(norm.dx, norm.dy, 'right_click');
       }
+      _spawnRipple(e.localPosition, const Color(0xFFF59E0B));
       HapticFeedback.lightImpact();
       return;
     }
 
     if (e.pointer == _primaryPointerId && _pointers.isEmpty && !cancelled) {
-      if (_touchMode == TouchMode.directTouch) {
-        if (_longPressFired) {
-          _longPressFired = false;
-        } else if (_dragging) {
-          final norm = _toNormalized(e.localPosition, videoRect);
-          widget.bridge.sendMouseAbs(norm.dx, norm.dy, 'up');
-        } else if (_singleStartPos != null) {
-          final norm = _toNormalized(_singleStartPos!, videoRect);
-          widget.bridge.sendMouseAbs(norm.dx, norm.dy, 'click');
-        }
-      } else if (_touchMode == TouchMode.trackpad) {
-        if (!_dragging) {
+      if (_longPressFired) {
+        _longPressFired = false;
+      } else if (_leftButtonHeld) {
+        _releaseHeldLeftIfNeeded(e.localPosition, videoRect);
+      } else if (!_movedBeyondSlop && _singleStartPos != null) {
+        final tapPos = _singleStartPos!;
+        final tapNorm = _toNormalized(tapPos, videoRect);
+        if (_touchMode == TouchMode.trackpad) {
           widget.bridge.sendMouseRel(0, 0, 'click');
+        } else {
+          // On rapid 2nd tap, reuse exact first-tap spot if within 28px so Windows registers double-click reliably.
+          final targetNorm = (_isSecondTapSequence && _lastTapNorm != null) ? _lastTapNorm! : tapNorm;
+          widget.bridge.sendMouseAbs(targetNorm.dx, targetNorm.dy, 'click');
         }
+        _spawnRipple(
+          tapPos,
+          _isSecondTapSequence ? const Color(0xFFA855F7) : const Color(0xFF38BDF8),
+        );
+        _lastTapTime = DateTime.now();
+        _lastTapPos = tapPos;
+        _lastTapNorm = tapNorm;
       }
-      _dragging = false;
+      _movedBeyondSlop = false;
       _singleStartPos = null;
+      _lastMovePos = null;
       _primaryPointerId = null;
+      _isSecondTapSequence = false;
+    }
+  }
+
+  void _toggleDragLock() {
+    setState(() => _dragLocked = !_dragLocked);
+    if (_dragLocked) {
+      widget.bridge.sendMouseRel(0, 0, 'left_down');
+      HapticFeedback.mediumImpact();
+    } else {
+      widget.bridge.sendMouseRel(0, 0, 'left_up');
+      HapticFeedback.lightImpact();
     }
   }
 
   void _handleTextChanged(String nextText) {
-    // Diff previous vs next text so IME / swipe typing works naturally
     int common = 0;
     final minLen = math.min(_lastKbText.length, nextText.length);
     while (common < minLen && _lastKbText.codeUnitAt(common) == nextText.codeUnitAt(common)) {
@@ -382,12 +557,35 @@ class _DisplayScreenState extends State<DisplayScreen> {
     }
     final deleted = _lastKbText.length - common;
     for (int i = 0; i < deleted; i++) {
-      widget.bridge.sendVKey(0x08); // VK_BACK
+      widget.bridge.sendVKey(0x08);
     }
     if (nextText.length > common) {
       widget.bridge.sendText(nextText.substring(common));
     }
     _lastKbText = nextText;
+  }
+
+  void _cycleTouchMode() {
+    final modes = TouchMode.values;
+    final next = modes[(modes.indexOf(_touchMode) + 1) % modes.length];
+    _setTouchMode(next);
+  }
+
+  void _setTouchMode(TouchMode next) {
+    if (_dragLocked || _leftButtonHeld) {
+      _dragLocked = false;
+      _leftButtonHeld = false;
+      widget.bridge.sendMouseRel(0, 0, 'left_up');
+    }
+    setState(() {
+      _touchMode = next;
+      if (next == TouchMode.trackpad) {
+        _showMouseDock = true;
+      } else if (next == TouchMode.viewOnly) {
+        _showMouseDock = false;
+      }
+    });
+    _showModeHint(next);
   }
 
   void _openSettingsSheet() {
@@ -398,124 +596,221 @@ class _DisplayScreenState extends State<DisplayScreen> {
         borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
       ),
       builder: (ctx) {
-        return SafeArea(
-          child: SingleChildScrollView(
-            padding: const EdgeInsets.all(18),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                const Text(
-                  'Display & Stream Settings',
-                  style: TextStyle(color: Colors.white, fontSize: 17, fontWeight: FontWeight.w700),
-                ),
-                const SizedBox(height: 12),
-                if (_monitors.isNotEmpty) ...[
-                  const Text('Laptop Monitor', style: TextStyle(color: Color(0xFF94A3B8), fontSize: 12.5)),
-                  const SizedBox(height: 8),
-                  Wrap(
-                    spacing: 8,
-                    runSpacing: 8,
-                    children: _monitors.map((m) {
-                      final active = m.id == _selectedMonitorId;
-                      return ChoiceChip(
-                        label: Text(m.name),
-                        selected: active,
-                        selectedColor: const Color(0xFF0EA5E9),
-                        backgroundColor: const Color(0xFF172235),
-                        labelStyle: TextStyle(
-                          color: active ? Colors.white : const Color(0xFFCBD5E1),
-                          fontSize: 12,
-                        ),
-                        onSelected: (_) {
-                          setState(() => _selectedMonitorId = m.id);
-                          widget.bridge.sendConfig(monitorId: m.id);
-                          Navigator.pop(ctx);
-                        },
-                      );
-                    }).toList(),
-                  ),
-                  const SizedBox(height: 14),
-                ],
-                if (!_hasExtendedDisplay) ...[
-                  SizedBox(
-                    width: double.infinity,
-                    child: FilledButton.icon(
-                      style: FilledButton.styleFrom(backgroundColor: const Color(0xFF2563EB)),
-                      onPressed: () {
-                        widget.bridge.requestExtendWindows();
-                        Navigator.pop(ctx);
-                      },
-                      icon: const Icon(Icons.add_to_queue_rounded),
-                      label: const Text('Try Switching Laptop to Extend Mode (Win+P)'),
-                    ),
-                  ),
-                  const SizedBox(height: 14),
-                ],
-                const Text('Fit Mode', style: TextStyle(color: Color(0xFF94A3B8), fontSize: 12.5)),
-                const SizedBox(height: 8),
-                SegmentedButton<VideoFitMode>(
-                  segments: const [
-                    ButtonSegment(value: VideoFitMode.contain, label: Text('Fit')),
-                    ButtonSegment(value: VideoFitMode.cover, label: Text('Fill')),
-                    ButtonSegment(value: VideoFitMode.stretch, label: Text('Stretch')),
-                  ],
-                  selected: {_fitMode},
-                  onSelectionChanged: (v) {
-                    setState(() => _fitMode = v.first);
-                    Navigator.pop(ctx);
-                  },
-                ),
-                const SizedBox(height: 14),
-                const Text('Quality Preset', style: TextStyle(color: Color(0xFF94A3B8), fontSize: 12.5)),
-                const SizedBox(height: 8),
-                Wrap(
-                  spacing: 8,
-                  runSpacing: 8,
-                  children: StreamPreset.presets.map((p) {
-                    final active = p.id == _preset.id;
-                    return ChoiceChip(
-                      label: Text(p.label),
-                      selected: active,
-                      selectedColor: const Color(0xFF0EA5E9),
-                      backgroundColor: const Color(0xFF172235),
-                      labelStyle: TextStyle(color: active ? Colors.white : const Color(0xFFCBD5E1)),
-                      onSelected: (_) {
-                        setState(() => _preset = p);
-                        widget.bridge.sendConfig(
-                          fps: p.fps,
-                          bitrate: p.bitrateBps,
-                          maxWidth: p.maxWidth,
-                          maxHeight: p.maxHeight,
-                        );
-                        Navigator.pop(ctx);
-                      },
-                    );
-                  }).toList(),
-                ),
-                const SizedBox(height: 14),
-                const Text('Virtual Monitor Resolution (if supported)', style: TextStyle(color: Color(0xFF94A3B8), fontSize: 12.5)),
-                const SizedBox(height: 8),
-                Wrap(
-                  spacing: 8,
+        return StatefulBuilder(
+          builder: (ctx, setSheetState) {
+            return SafeArea(
+              child: SingleChildScrollView(
+                padding: const EdgeInsets.all(18),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
                   children: [
-                    for (final res in const [
-                      [1920, 1080],
-                      [1600, 900],
-                      [1280, 720],
-                    ])
-                      OutlinedButton(
-                        onPressed: () {
-                          widget.bridge.requestMonitorResolution(res[0], res[1]);
-                          Navigator.pop(ctx);
-                        },
-                        child: Text('${res[0]}x${res[1]}'),
+                    const Text(
+                      'Display, Touch & Mouse Settings',
+                      style: TextStyle(color: Colors.white, fontSize: 17, fontWeight: FontWeight.w700),
+                    ),
+                    const SizedBox(height: 12),
+                    const Text('Control Mode', style: TextStyle(color: Color(0xFF94A3B8), fontSize: 12.5)),
+                    const SizedBox(height: 8),
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 8,
+                      children: TouchMode.values.map((m) {
+                        final active = m == _touchMode;
+                        return ChoiceChip(
+                          label: Text(m.shortLabel),
+                          selected: active,
+                          selectedColor: const Color(0xFF0EA5E9),
+                          backgroundColor: const Color(0xFF172235),
+                          labelStyle: TextStyle(color: active ? Colors.white : const Color(0xFFCBD5E1)),
+                          onSelected: (_) {
+                            _setTouchMode(m);
+                            Navigator.pop(ctx);
+                          },
+                        );
+                      }).toList(),
+                    ),
+                    const SizedBox(height: 12),
+                    SwitchListTile(
+                      contentPadding: EdgeInsets.zero,
+                      dense: true,
+                      activeThumbColor: const Color(0xFF38BDF8),
+                      title: const Text('Show Mouse Buttons Bar', style: TextStyle(color: Colors.white, fontSize: 13.5)),
+                      subtitle: const Text('Left, Double, Drag Lock, Right, Scroll Up/Down', style: TextStyle(color: Color(0xFF94A3B8), fontSize: 11.5)),
+                      value: _showMouseDock,
+                      onChanged: (v) {
+                        setState(() => _showMouseDock = v);
+                        setSheetState(() {});
+                      },
+                    ),
+                    SwitchListTile(
+                      contentPadding: EdgeInsets.zero,
+                      dense: true,
+                      activeThumbColor: const Color(0xFF38BDF8),
+                      title: const Text('Right-Edge Scroll Strip', style: TextStyle(color: Colors.white, fontSize: 13.5)),
+                      subtitle: const Text('Slide thumb on right edge anytime to scroll PC', style: TextStyle(color: Color(0xFF94A3B8), fontSize: 11.5)),
+                      value: _showEdgeScrollStrip,
+                      onChanged: (v) {
+                        setState(() => _showEdgeScrollStrip = v);
+                        setSheetState(() {});
+                      },
+                    ),
+                    SwitchListTile(
+                      contentPadding: EdgeInsets.zero,
+                      dense: true,
+                      activeThumbColor: const Color(0xFF38BDF8),
+                      title: const Text('Natural Touch Scrolling', style: TextStyle(color: Colors.white, fontSize: 13.5)),
+                      value: _naturalScroll,
+                      onChanged: (v) {
+                        setState(() => _naturalScroll = v);
+                        setSheetState(() {});
+                      },
+                    ),
+                    Row(
+                      children: [
+                        const Text('Mouse Speed', style: TextStyle(color: Color(0xFFCBD5E1), fontSize: 12.5)),
+                        Expanded(
+                          child: Slider(
+                            value: _trackpadSpeed,
+                            min: 0.8,
+                            max: 3.0,
+                            divisions: 11,
+                            label: '${_trackpadSpeed.toStringAsFixed(1)}x',
+                            onChanged: (v) {
+                              setState(() => _trackpadSpeed = v);
+                              setSheetState(() {});
+                            },
+                          ),
+                        ),
+                      ],
+                    ),
+                    Row(
+                      children: [
+                        const Text('Scroll Speed', style: TextStyle(color: Color(0xFFCBD5E1), fontSize: 12.5)),
+                        Expanded(
+                          child: Slider(
+                            value: _scrollSpeed,
+                            min: 0.5,
+                            max: 2.5,
+                            divisions: 8,
+                            label: '${_scrollSpeed.toStringAsFixed(1)}x',
+                            onChanged: (v) {
+                              setState(() => _scrollSpeed = v);
+                              setSheetState(() {});
+                            },
+                          ),
+                        ),
+                      ],
+                    ),
+                    if (_monitors.isNotEmpty) ...[
+                      const Divider(color: Color(0xFF1E293B)),
+                      const Text('Laptop Monitor', style: TextStyle(color: Color(0xFF94A3B8), fontSize: 12.5)),
+                      const SizedBox(height: 8),
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 8,
+                        children: _monitors.map((m) {
+                          final active = m.id == _selectedMonitorId;
+                          return ChoiceChip(
+                            label: Text(m.name),
+                            selected: active,
+                            selectedColor: const Color(0xFF0EA5E9),
+                            backgroundColor: const Color(0xFF172235),
+                            labelStyle: TextStyle(
+                              color: active ? Colors.white : const Color(0xFFCBD5E1),
+                              fontSize: 12,
+                            ),
+                            onSelected: (_) {
+                              setState(() => _selectedMonitorId = m.id);
+                              widget.bridge.sendConfig(monitorId: m.id);
+                              Navigator.pop(ctx);
+                            },
+                          );
+                        }).toList(),
                       ),
+                      const SizedBox(height: 14),
+                    ],
+                    if (!_hasExtendedDisplay) ...[
+                      SizedBox(
+                        width: double.infinity,
+                        child: FilledButton.icon(
+                          style: FilledButton.styleFrom(backgroundColor: const Color(0xFF2563EB)),
+                          onPressed: () {
+                            widget.bridge.requestExtendWindows();
+                            Navigator.pop(ctx);
+                          },
+                          icon: const Icon(Icons.add_to_queue_rounded),
+                          label: const Text('Try Switching Laptop to Extend Mode (Win+P)'),
+                        ),
+                      ),
+                      const SizedBox(height: 14),
+                    ],
+                    const Text('Fit Mode', style: TextStyle(color: Color(0xFF94A3B8), fontSize: 12.5)),
+                    const SizedBox(height: 8),
+                    SegmentedButton<VideoFitMode>(
+                      segments: const [
+                        ButtonSegment(value: VideoFitMode.contain, label: Text('Fit')),
+                        ButtonSegment(value: VideoFitMode.cover, label: Text('Fill')),
+                        ButtonSegment(value: VideoFitMode.stretch, label: Text('Stretch')),
+                      ],
+                      selected: {_fitMode},
+                      onSelectionChanged: (v) {
+                        setState(() => _fitMode = v.first);
+                        Navigator.pop(ctx);
+                      },
+                    ),
+                    const SizedBox(height: 14),
+                    const Text('Quality Preset', style: TextStyle(color: Color(0xFF94A3B8), fontSize: 12.5)),
+                    const SizedBox(height: 8),
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 8,
+                      children: StreamPreset.presets.map((p) {
+                        final active = p.id == _preset.id;
+                        return ChoiceChip(
+                          label: Text(p.label),
+                          selected: active,
+                          selectedColor: const Color(0xFF0EA5E9),
+                          backgroundColor: const Color(0xFF172235),
+                          labelStyle: TextStyle(color: active ? Colors.white : const Color(0xFFCBD5E1)),
+                          onSelected: (_) {
+                            setState(() => _preset = p);
+                            widget.bridge.sendConfig(
+                              fps: p.fps,
+                              bitrate: p.bitrateBps,
+                              maxWidth: p.maxWidth,
+                              maxHeight: p.maxHeight,
+                            );
+                            Navigator.pop(ctx);
+                          },
+                        );
+                      }).toList(),
+                    ),
+                    const SizedBox(height: 14),
+                    const Text('Virtual Monitor Resolution (if supported)', style: TextStyle(color: Color(0xFF94A3B8), fontSize: 12.5)),
+                    const SizedBox(height: 8),
+                    Wrap(
+                      spacing: 8,
+                      children: [
+                        for (final res in const [
+                          [1920, 1080],
+                          [1600, 900],
+                          [1280, 720],
+                        ])
+                          OutlinedButton(
+                            onPressed: () {
+                              widget.bridge.requestMonitorResolution(res[0], res[1]);
+                              Navigator.pop(ctx);
+                            },
+                            child: Text('${res[0]}x${res[1]}'),
+                          ),
+                      ],
+                    ),
                   ],
                 ),
-              ],
-            ),
-          ),
+              ),
+            );
+          },
         );
       },
     );
@@ -572,6 +867,77 @@ class _DisplayScreenState extends State<DisplayScreen> {
             ),
           ),
 
+          // Visual tap feedback ripples
+          ..._ripples.map(
+            (r) => Positioned(
+              left: r.position.dx - 22,
+              top: r.position.dy - 22,
+              child: IgnorePointer(
+                child: TweenAnimationBuilder<double>(
+                  key: ValueKey(r.id),
+                  tween: Tween(begin: 0.35, end: 1.15),
+                  duration: const Duration(milliseconds: 300),
+                  builder: (_, val, _) => Opacity(
+                    opacity: (1.2 - val).clamp(0.0, 1.0),
+                    child: Transform.scale(
+                      scale: val,
+                      child: Container(
+                        width: 44,
+                        height: 44,
+                        decoration: BoxDecoration(
+                          shape: BoxShape.circle,
+                          border: Border.all(color: r.color, width: 2.5),
+                          color: r.color.withValues(alpha: 0.16),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+
+          // Right-edge dedicated smooth scroll strip
+          if (_showEdgeScrollStrip && _touchMode != TouchMode.viewOnly && !_showKeyboard)
+            Positioned(
+              right: 4,
+              top: 76,
+              bottom: _showMouseDock ? 72 : 24,
+              child: GestureDetector(
+                behavior: HitTestBehavior.opaque,
+                onVerticalDragStart: (d) => _lastEdgeStripY = d.localPosition.dy,
+                onVerticalDragUpdate: (d) {
+                  final prev = _lastEdgeStripY ?? d.localPosition.dy;
+                  final dy = d.localPosition.dy - prev;
+                  _lastEdgeStripY = d.localPosition.dy;
+                  _flushScroll(0, dy * 1.4);
+                },
+                onVerticalDragEnd: (_) => _lastEdgeStripY = null,
+                child: Container(
+                  width: 24,
+                  decoration: BoxDecoration(
+                    color: const Color(0xFF0F172A).withValues(alpha: 0.42),
+                    borderRadius: BorderRadius.circular(999),
+                    border: Border.all(color: const Color(0xFF38BDF8).withValues(alpha: 0.25)),
+                  ),
+                  child: const Column(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      Padding(
+                        padding: EdgeInsets.only(top: 6),
+                        child: Icon(Icons.keyboard_arrow_up_rounded, size: 16, color: Color(0xFF94A3B8)),
+                      ),
+                      Icon(Icons.swap_vert_rounded, size: 14, color: Color(0xFF38BDF8)),
+                      Padding(
+                        padding: EdgeInsets.only(bottom: 6),
+                        child: Icon(Icons.keyboard_arrow_down_rounded, size: 16, color: Color(0xFF94A3B8)),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+
           if (!_connected || (_fps == 0 && _kbps == 0))
             IgnorePointer(
               child: Center(
@@ -603,17 +969,51 @@ class _DisplayScreenState extends State<DisplayScreen> {
 
           // Floating HUD
           Positioned(
-            top: 10,
+            top: 8,
             left: 12,
             right: 12,
             child: SafeArea(
               bottom: false,
-              child: Align(
-                alignment: _hudCollapsed ? Alignment.topRight : Alignment.topCenter,
-                child: _hudCollapsed ? _buildCollapsedPill() : _buildFullHud(),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Align(
+                    alignment: _hudCollapsed ? Alignment.topRight : Alignment.topCenter,
+                    child: _hudCollapsed ? _buildCollapsedPill() : _buildFullHud(),
+                  ),
+                  if (_modeHintBanner != null && !_hudCollapsed) ...[
+                    const SizedBox(height: 6),
+                    IgnorePointer(
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 5),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFF0F172A).withValues(alpha: 0.85),
+                          borderRadius: BorderRadius.circular(999),
+                          border: Border.all(color: const Color(0xFF38BDF8).withValues(alpha: 0.35)),
+                        ),
+                        child: Text(
+                          _modeHintBanner!,
+                          style: const TextStyle(color: Color(0xFFE2E8F0), fontSize: 11.5),
+                        ),
+                      ),
+                    ),
+                  ],
+                ],
               ),
             ),
           ),
+
+          // Optional Mouse Quick-Action Bar
+          if (_showMouseDock && !_showKeyboard)
+            Positioned(
+              left: 12,
+              right: _showEdgeScrollStrip ? 36 : 12,
+              bottom: 10,
+              child: SafeArea(
+                top: false,
+                child: Center(child: _buildMouseDock()),
+              ),
+            ),
 
           // Virtual Keyboard & Shortcuts Bar
           if (_showKeyboard)
@@ -624,6 +1024,84 @@ class _DisplayScreenState extends State<DisplayScreen> {
               child: _buildKeyboardBar(),
             ),
         ],
+      ),
+    );
+  }
+
+  Widget _buildMouseDock() {
+    return SingleChildScrollView(
+      scrollDirection: Axis.horizontal,
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+        decoration: BoxDecoration(
+          color: const Color(0xFF0B111C).withValues(alpha: 0.88),
+          borderRadius: BorderRadius.circular(16),
+          border: Border.all(color: const Color(0xFF263854)),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            _dockBtn('L-Click', Icons.touch_app_rounded, () {
+              widget.bridge.sendMouseRel(0, 0, 'click');
+            }),
+            _dockBtn('2x Click', Icons.ads_click_rounded, () {
+              widget.bridge.sendMouseRel(0, 0, 'double_click');
+            }),
+            _dockBtn(
+              _dragLocked ? 'Drop' : 'Drag',
+              Icons.open_with_rounded,
+              _toggleDragLock,
+              active: _dragLocked,
+            ),
+            _dockBtn('R-Click', Icons.menu_open_rounded, () {
+              widget.bridge.sendMouseRel(0, 0, 'right_click');
+            }),
+            _dockBtn('Mid-Click', Icons.radio_button_checked_rounded, () {
+              widget.bridge.sendMouseRel(0, 0, 'middle_click');
+            }),
+            _dockBtn('Scroll ↑', Icons.arrow_upward_rounded, () {
+              widget.bridge.sendScroll(dy: 240);
+            }),
+            _dockBtn('Scroll ↓', Icons.arrow_downward_rounded, () {
+              widget.bridge.sendScroll(dy: -240);
+            }),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _dockBtn(String label, IconData icon, VoidCallback onTap, {bool active = false}) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 3),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(10),
+        onTap: onTap,
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+          decoration: BoxDecoration(
+            color: active ? const Color(0xFF10B981).withValues(alpha: 0.25) : const Color(0xFF162033),
+            borderRadius: BorderRadius.circular(10),
+            border: Border.all(
+              color: active ? const Color(0xFF34D399) : const Color(0xFF283A57),
+            ),
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(icon, size: 15, color: active ? const Color(0xFF34D399) : const Color(0xFF38BDF8)),
+              const SizedBox(width: 5),
+              Text(
+                label,
+                style: TextStyle(
+                  color: active ? const Color(0xFF34D399) : Colors.white,
+                  fontSize: 11.5,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ],
+          ),
+        ),
       ),
     );
   }
@@ -651,7 +1129,7 @@ class _DisplayScreenState extends State<DisplayScreen> {
             ),
             const SizedBox(width: 6),
             Text(
-              '${_fps.toStringAsFixed(0)} fps • ${_rttMs}ms',
+              '${_touchMode.shortLabel} • ${_fps.toStringAsFixed(0)} fps • ${_rttMs}ms',
               style: const TextStyle(color: Colors.white, fontSize: 11.5, fontWeight: FontWeight.w600),
             ),
             const SizedBox(width: 6),
@@ -665,14 +1143,10 @@ class _DisplayScreenState extends State<DisplayScreen> {
   Widget _buildFullHud() {
     final mbps = (_kbps / 1000.0).toStringAsFixed(1);
     final modeIcon = switch (_touchMode) {
-      TouchMode.directTouch => Icons.touch_app_rounded,
+      TouchMode.touchScroll => Icons.swipe_vertical_rounded,
+      TouchMode.directDrag => Icons.touch_app_rounded,
       TouchMode.trackpad => Icons.mouse_rounded,
       TouchMode.viewOnly => Icons.zoom_in_rounded,
-    };
-    final modeLabel = switch (_touchMode) {
-      TouchMode.directTouch => 'Touch',
-      TouchMode.trackpad => 'Trackpad',
-      TouchMode.viewOnly => 'Zoom',
     };
 
     return SingleChildScrollView(
@@ -703,17 +1177,16 @@ class _DisplayScreenState extends State<DisplayScreen> {
             const SizedBox(width: 10),
             _hudChipButton(
               icon: modeIcon,
-              label: modeLabel,
+              label: _touchMode.shortLabel,
               active: true,
-              onTap: () {
-                setState(() {
-                  _touchMode = switch (_touchMode) {
-                    TouchMode.directTouch => TouchMode.trackpad,
-                    TouchMode.trackpad => TouchMode.viewOnly,
-                    TouchMode.viewOnly => TouchMode.directTouch,
-                  };
-                });
-              },
+              onTap: _cycleTouchMode,
+            ),
+            const SizedBox(width: 6),
+            _hudChipButton(
+              icon: Icons.gamepad_rounded,
+              label: 'Mouse Bar',
+              active: _showMouseDock,
+              onTap: () => setState(() => _showMouseDock = !_showMouseDock),
             ),
             const SizedBox(width: 6),
             _hudChipButton(
@@ -738,7 +1211,7 @@ class _DisplayScreenState extends State<DisplayScreen> {
             ),
             _hudIconButton(
               icon: Icons.tune_rounded,
-              tooltip: 'Display Settings',
+              tooltip: 'Display & Touch Settings',
               onTap: _openSettingsSheet,
             ),
             _hudIconButton(
@@ -833,16 +1306,24 @@ class _DisplayScreenState extends State<DisplayScreen> {
                 _shortcutBtn('Esc', () => widget.bridge.sendVKey(0x1B)),
                 _shortcutBtn('Tab', () => widget.bridge.sendVKey(0x09)),
                 _shortcutBtn('Win', () => widget.bridge.sendVKey(0x5B)),
+                _shortcutBtn('Win+D', () => widget.bridge.sendCombo([0x5B, 0x44])),
                 _shortcutBtn('Alt+Tab', () => widget.bridge.sendCombo([0x12, 0x09])),
                 _shortcutBtn('Ctrl+C', () => widget.bridge.sendCombo([0x11, 0x43])),
                 _shortcutBtn('Ctrl+V', () => widget.bridge.sendCombo([0x11, 0x56])),
+                _shortcutBtn('Ctrl+A', () => widget.bridge.sendCombo([0x11, 0x41])),
                 _shortcutBtn('Ctrl+Z', () => widget.bridge.sendCombo([0x11, 0x5A])),
+                _shortcutBtn('PgUp', () => widget.bridge.sendVKey(0x21)),
+                _shortcutBtn('PgDn', () => widget.bridge.sendVKey(0x22)),
                 _shortcutBtn('←', () => widget.bridge.sendVKey(0x25)),
                 _shortcutBtn('↑', () => widget.bridge.sendVKey(0x26)),
                 _shortcutBtn('↓', () => widget.bridge.sendVKey(0x28)),
                 _shortcutBtn('→', () => widget.bridge.sendVKey(0x27)),
+                _shortcutBtn('Del', () => widget.bridge.sendVKey(0x2E)),
                 _shortcutBtn('⌫', () => widget.bridge.sendVKey(0x08)),
                 _shortcutBtn('⏎', () => widget.bridge.sendVKey(0x0D)),
+                _shortcutBtn('⏯', () => widget.bridge.sendVKey(0xB3)),
+                _shortcutBtn('🔉', () => widget.bridge.sendVKey(0xAE)),
+                _shortcutBtn('🔊', () => widget.bridge.sendVKey(0xAF)),
               ],
             ),
           ),

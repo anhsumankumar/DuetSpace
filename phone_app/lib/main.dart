@@ -15,7 +15,7 @@ class ChaloDisplayApp extends StatelessWidget {
   Widget build(BuildContext context) {
     final bridge = NativeStreamBridge();
     return MaterialApp(
-      title: 'ChaloDisplay',
+      title: 'DuetSpace',
       debugShowCheckedModeBanner: false,
       theme: ThemeData(
         brightness: Brightness.dark,

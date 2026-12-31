@@ -23,6 +23,7 @@ class _ConnectScreenState extends State<ConnectScreen> {
   List<DiscoveredHost> _discovered = const [];
   List<DiscoveredHost> _recent = const [];
   StreamPreset _selectedPreset = StreamPreset.presets.first;
+  TouchMode _defaultTouchMode = TouchMode.touchScroll;
   bool _autoLandscape = true;
   String _deviceName = 'Android Phone';
 
@@ -92,6 +93,7 @@ class _ConnectScreenState extends State<ConnectScreen> {
           initialPreset: _selectedPreset,
           initialMonitorId: monitorId ?? host.selectedMonitorId,
           autoLandscape: _autoLandscape,
+          initialTouchMode: _defaultTouchMode,
         ),
       ),
     );
@@ -224,7 +226,7 @@ class _ConnectScreenState extends State<ConnectScreen> {
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 const Text(
-                  'ChaloDisplay',
+                  'DuetSpace',
                   style: TextStyle(
                     fontSize: 22,
                     fontWeight: FontWeight.w700,
@@ -485,6 +487,45 @@ class _ConnectScreenState extends State<ConnectScreen> {
               ),
               value: _autoLandscape,
               onChanged: (v) => setState(() => _autoLandscape = v),
+            ),
+            const Divider(color: Color(0xFF1E293B), height: 14),
+            const Align(
+              alignment: Alignment.centerLeft,
+              child: Padding(
+                padding: EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+                child: Text(
+                  'Default Touch / Mouse Control',
+                  style: TextStyle(color: Colors.white, fontSize: 13.5, fontWeight: FontWeight.w500),
+                ),
+              ),
+            ),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(6, 4, 6, 4),
+              child: Wrap(
+                spacing: 8,
+                runSpacing: 6,
+                children: [TouchMode.touchScroll, TouchMode.trackpad, TouchMode.directDrag].map((mode) {
+                  final selected = _defaultTouchMode == mode;
+                  return ChoiceChip(
+                    label: Text(mode.shortLabel),
+                    selected: selected,
+                    selectedColor: const Color(0xFF0EA5E9),
+                    backgroundColor: const Color(0xFF172235),
+                    labelStyle: TextStyle(
+                      color: selected ? Colors.white : const Color(0xFFCBD5E1),
+                      fontSize: 12,
+                    ),
+                    onSelected: (_) => setState(() => _defaultTouchMode = mode),
+                  );
+                }).toList(),
+              ),
+            ),
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+              child: Text(
+                _defaultTouchMode.description,
+                style: const TextStyle(color: Color(0xFF94A3B8), fontSize: 11.5),
+              ),
             ),
           ],
         ),

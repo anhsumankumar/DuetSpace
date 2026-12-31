@@ -171,9 +171,29 @@ class StreamPreset {
 }
 
 enum TouchMode {
-  directTouch,
+  touchScroll,
+  directDrag,
   trackpad,
   viewOnly,
+}
+
+extension TouchModeInfo on TouchMode {
+  String get shortLabel => switch (this) {
+        TouchMode.touchScroll => 'Scroll',
+        TouchMode.directDrag => 'Touch',
+        TouchMode.trackpad => 'Mouse',
+        TouchMode.viewOnly => 'Zoom',
+      };
+
+  String get description => switch (this) {
+        TouchMode.touchScroll =>
+          'Tap=Click • 2xTap=Open • Swipe=Scroll • Hold=Right-Click',
+        TouchMode.directDrag =>
+          'Tap=Click • Drag=Move Window • 2-Finger=Scroll • Hold=Right-Click',
+        TouchMode.trackpad =>
+          'Slide=Move Cursor • Tap=Click • 2-Finger=Scroll • 2xTap+Hold=Drag',
+        TouchMode.viewOnly => 'Pinch up to 4x to zoom & inspect text',
+      };
 }
 
 enum VideoFitMode {
